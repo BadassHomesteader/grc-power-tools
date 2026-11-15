@@ -1,8 +1,10 @@
 import Cocoa
+import CoreImage
 
 /// Annotation whiteboard (hold hotkey + E): a full-screen dimmed overlay showing
 /// the clipboard image (typically the hold + S shot just taken), centered at its
-/// physical size. Draw pen / arrow / rect / text / circle / polygon / line over it; ⏎ composites the ink at
+/// physical size. Draw pen / arrow / rect / text / circle / polygon / line over it,
+/// or blur a rect / polygon region (redaction); ⏎ composites the ink at
 /// the image's FULL original pixel resolution and copies the result to the
 /// clipboard; Esc cancels. Same KeyableWindow + local-monitor recipe as the grid
 /// and Quick Capture, because the text tool puts a field editor in play.
@@ -86,10 +88,17 @@ final class Whiteboard {
     }
 }
 
-/// Raw value + 1 is the digit shortcut, so new tools append (keeps 1–4 stable).
+/// Raw value + 1 is the digit shortcut, so new tools append (keeps 1–7 stable).
 enum WBTool: Int, CaseIterable {
-    case pen = 0, arrow, rect, text, circle, polygon, line
-    var label: String { ["Pen 1", "Arrow 2", "Rect 3", "Text 4", "Circle 5", "Polygon 6", "Line 7"][rawValue] }
+    case pen = 0, arrow, rect, text, circle, polygon, line, blurRect, blurPolygon
+    var label: String {
+        ["Pen 1", "Arrow 2", "Rect 3", "Text 4", "Circle 5", "Polygon 6", "Line 7",
+         "Blur Rect 8", "Blur Poly 9"][rawValue]
+    }
+    /// Click-per-vertex tools share the polygon state machine.
+    var isPolygonal: Bool { self == .polygon || self == .blurPolygon }
+    /// Blur regions reveal a blurred copy of the image; they ignore color/width.
+    var isBlur: Bool { self == .blurRect || self == .blurPolygon }
 }
 
 /// One annotation, in IMAGE-LOCAL VIEW POINTS: relative to imageRect.origin,
@@ -99,7 +108,7 @@ struct WBStroke {
     var tool: WBTool
     var color: NSColor
     var width: CGFloat = 3          // line width in image-local view points
-    var points: [NSPoint]           // pen: full path; arrow/rect/circle/line: [start, end]; polygon: vertices; text: [origin]
+    var points: [NSPoint]           // pen: full path; arrow/rect/circle/line/blurRect: [start, end]; polygon/blurPolygon: vertices; text: [origin]
     var text: String = ""           // text tool only
     var fontSize: CGFloat = 18      // text tool only, image-local view points
 }
@@ -111,6 +120,7 @@ final class WhiteboardView: NSView, NSTextFieldDelegate {
     private let pngOriginal: Data
     private let image: NSImage             // on-screen draw
     private let srcRep: NSBitmapImageRep   // pixel truth for geometry + export
+    private let blurred: NSImage?          // whole image pre-blurred once; blur tools clip it to their shape
     private let dark: Bool
     private var strokes: [WBStroke] = []
     private var current: WBStroke?         // in-progress drag
@@ -143,8 +153,22 @@ final class WhiteboardView: NSView, NSTextFieldDelegate {
         self.pngOriginal = png
         self.srcRep = rep
         self.image = img
+        self.blurred = Self.makeBlurred(rep: rep, size: img.size)
         self.dark = dark
         super.init(frame: .zero)
+    }
+
+    /// Gaussian blur of the whole source, at source pixels. Sigma scales with
+    /// the image so text is unreadable on both a small crop and a full Retina
+    /// display. clampedToExtent keeps the edges from fading to transparent.
+    private static func makeBlurred(rep: NSBitmapImageRep, size: NSSize) -> NSImage? {
+        guard let ci = CIImage(bitmapImageRep: rep) else { return nil }
+        let sigma = max(10, Double(max(rep.pixelsWide, rep.pixelsHigh)) / 110)
+        let out = ci.clampedToExtent()
+            .applyingGaussianBlur(sigma: sigma)
+            .cropped(to: ci.extent)
+        guard let cg = CIContext().createCGImage(out, from: ci.extent) else { return nil }
+        return NSImage(cgImage: cg, size: size)
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -165,7 +189,8 @@ final class WhiteboardView: NSView, NSTextFieldDelegate {
         self.tool = tool
         self.colorIndex = colorIndex
         polygon = pendingPolygon.isEmpty ? nil
-            : WBStroke(tool: .polygon, color: Self.palette[colorIndex], points: pendingPolygon)
+            : WBStroke(tool: tool.isPolygonal ? tool : .polygon,
+                       color: Self.palette[colorIndex], points: pendingPolygon)
         polygonCursor = cursor
         needsDisplay = true
     }
@@ -268,7 +293,7 @@ final class WhiteboardView: NSView, NSTextFieldDelegate {
         commitActiveText()
         let ip = toImageLocal(p)
         if tool == .text { beginText(at: ip); return }
-        if tool == .polygon { placeVertex(at: ip, clickCount: event.clickCount); return }
+        if tool.isPolygonal { placeVertex(at: ip, clickCount: event.clickCount); return }
         current = WBStroke(tool: tool, color: Self.palette[colorIndex],
                            points: tool == .pen ? [ip] : [ip, ip])
     }
@@ -284,13 +309,13 @@ final class WhiteboardView: NSView, NSTextFieldDelegate {
     override func mouseUp(with event: NSEvent) {
         guard let s = current else { return }
         current = nil
-        // Drop degenerates: a bare click with pen, or a <3pt arrow/rect/circle/line.
+        // Drop degenerates: a bare click with pen, or a <3pt arrow/rect/circle/line/blur rect.
         switch s.tool {
         case .pen:
             if s.points.count >= 2 { strokes.append(s) }
-        case .arrow, .rect, .circle, .line:
+        case .arrow, .rect, .circle, .line, .blurRect:
             if hypot(s.points[1].x - s.points[0].x, s.points[1].y - s.points[0].y) >= 3 { strokes.append(s) }
-        case .text, .polygon:
+        case .text, .polygon, .blurPolygon:
             break
         }
         needsDisplay = true
@@ -350,7 +375,7 @@ final class WhiteboardView: NSView, NSTextFieldDelegate {
         guard var poly = polygon else {
             // The 2nd click of a double-click that just closed a shape — not a new start.
             guard clickCount == 1 else { return }
-            polygon = WBStroke(tool: .polygon, color: Self.palette[colorIndex], points: [ip])
+            polygon = WBStroke(tool: tool, color: Self.palette[colorIndex], points: [ip])
             polygonCursor = ip
             needsDisplay = true
             return
@@ -465,27 +490,86 @@ final class WhiteboardView: NSView, NSTextFieldDelegate {
         let t = NSAffineTransform()
         t.translateX(by: imageRect.minX, yBy: imageRect.minY)
         t.concat()
-        for s in strokes { Self.drawStroke(s) }
-        if let current { Self.drawStroke(current) }
+        drawInk(live: true)
+        if let current, current.tool.isBlur { Self.drawBlurOutline(Self.blurPath(current)) }
         if let polygon { drawPendingPolygon(polygon) }
         NSGraphicsContext.current?.restoreGraphicsState()
 
         drawToolbar()
     }
 
+    /// Replays every annotation in image-local points under whatever CTM is
+    /// current — screen (translate) and export (scale) share it. Blur regions
+    /// go FIRST so they only ever redact the screenshot: arrows, boxes and text
+    /// drawn over a blurred area stay sharp. `live` adds the in-progress drag
+    /// and the half-drawn blur polygon's fill (screen only).
+    private func drawInk(live: Bool) {
+        let canvas = imageRect.size
+        for s in strokes where s.tool.isBlur { drawBlur(Self.blurPath(s), canvas: canvas) }
+        if live, let current, current.tool.isBlur { drawBlur(Self.blurPath(current), canvas: canvas) }
+        if live, let polygon, polygon.tool == .blurPolygon {
+            var pts = polygon.points
+            if let polygonCursor { pts.append(polygonCursor) }
+            if pts.count >= 3 { drawBlur(Self.blurPath(WBStroke(tool: .blurPolygon, color: .clear, points: pts)), canvas: canvas) }
+        }
+        for s in strokes where !s.tool.isBlur { Self.drawStroke(s) }
+        if live, let current, !current.tool.isBlur { Self.drawStroke(current) }
+    }
+
+    /// The blurred copy of the whole image, laid over the canvas and clipped
+    /// to the region — so the region shows exactly what's beneath it, blurred.
+    private func drawBlur(_ path: NSBezierPath, canvas: NSSize) {
+        guard let blurred else { return }
+        NSGraphicsContext.current?.saveGraphicsState()
+        path.addClip()
+        blurred.draw(in: NSRect(origin: .zero, size: canvas), from: .zero, operation: .sourceOver, fraction: 1)
+        NSGraphicsContext.current?.restoreGraphicsState()
+    }
+
+    private static func blurPath(_ s: WBStroke) -> NSBezierPath {
+        let path = NSBezierPath()
+        if s.tool == .blurRect, s.points.count >= 2 {
+            path.appendRect(NSRect(x: min(s.points[0].x, s.points[1].x), y: min(s.points[0].y, s.points[1].y),
+                                   width: abs(s.points[1].x - s.points[0].x), height: abs(s.points[1].y - s.points[0].y)))
+        } else if s.points.count >= 3 {
+            path.move(to: s.points[0])
+            for p in s.points.dropFirst() { path.line(to: p) }
+            path.close()
+        }
+        return path
+    }
+
+    /// Dashed white-on-black edge for a blur region still being drawn, so it
+    /// reads even over flat areas where the blur itself is invisible.
+    private static func drawBlurOutline(_ path: NSBezierPath) {
+        path.lineWidth = 1.5
+        path.lineJoinStyle = .round
+        NSColor.black.withAlphaComponent(0.6).setStroke()
+        path.setLineDash(nil, count: 0, phase: 0)
+        path.stroke()
+        NSColor.white.setStroke()
+        path.setLineDash([5, 4], count: 2, phase: 0)
+        path.stroke()
+    }
+
     /// The open polyline so far, a rubber-band edge to the cursor, and a ring
     /// on vertex 1 marking where to click to close. Screen-only — never exported.
     private func drawPendingPolygon(_ poly: WBStroke) {
         guard let first = poly.points.first else { return }
-        poly.color.set()
         let path = NSBezierPath()
-        path.lineWidth = poly.width
-        path.lineCapStyle = .round
-        path.lineJoinStyle = .round
         path.move(to: first)
         for p in poly.points.dropFirst() { path.line(to: p) }
         if let polygonCursor { path.line(to: polygonCursor) }
-        path.stroke()
+        if poly.tool == .blurPolygon {
+            Self.drawBlurOutline(path)
+            NSColor.white.set()
+        } else {
+            poly.color.set()
+            path.lineWidth = poly.width
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            path.stroke()
+        }
         let r = Self.closeRadius
         let ring = NSBezierPath(ovalIn: NSRect(x: first.x - r, y: first.y - r, width: r * 2, height: r * 2))
         ring.lineWidth = 1.5
@@ -629,6 +713,8 @@ final class WhiteboardView: NSView, NSTextFieldDelegate {
                 .font: NSFont.systemFont(ofSize: s.fontSize, weight: .semibold),
                 .foregroundColor: s.color,
             ])
+        case .blurRect, .blurPolygon:
+            break  // drawn by drawBlur (needs the blurred image), ahead of all ink
         }
     }
 
@@ -657,7 +743,7 @@ final class WhiteboardView: NSView, NSTextFieldDelegate {
         let t = NSAffineTransform()
         t.scale(by: CGFloat(pw) / imageRect.width)
         t.concat()
-        for s in strokes { Self.drawStroke(s) }
+        drawInk(live: false)
         ctx.flushGraphics()
         NSGraphicsContext.restoreGraphicsState()
         return rep.representation(using: .png, properties: [:])
@@ -697,6 +783,12 @@ extension WhiteboardView {
                               NSPoint(x: w * 0.91, y: h * 0.9), NSPoint(x: w * 0.77, y: h * 0.84)]),
             WBStroke(tool: .line, color: palette[0],
                      points: [NSPoint(x: w * 0.55, y: h * 0.06), NSPoint(x: w * 0.72, y: h * 0.22)]),
+            // Over the text lines; the arrow crosses the polygon to show ink stays sharp.
+            WBStroke(tool: .blurRect, color: palette[0],
+                     points: [NSPoint(x: w * 0.08, y: h * 0.36), NSPoint(x: w * 0.32, y: h * 0.52)]),
+            WBStroke(tool: .blurPolygon, color: palette[0],
+                     points: [NSPoint(x: w * 0.54, y: h * 0.34), NSPoint(x: w * 0.7, y: h * 0.4),
+                              NSPoint(x: w * 0.64, y: h * 0.56), NSPoint(x: w * 0.55, y: h * 0.5)]),
         ]
     }
 

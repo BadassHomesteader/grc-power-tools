@@ -762,14 +762,16 @@ case "whiteboard-preview":
     // `polygon` adds a half-drawn polygon (rubber band, close ring, hint).
     let out = args.count >= 2 ? args[1] : "whiteboard-preview.png"
     let dark = !args.contains("light")
-    let pending = args.contains("polygon")
+    // `blurpoly` = the same half-drawn shape with the blur polygon tool.
+    let blurPoly = args.contains("blurpoly")
+    let pending = args.contains("polygon") || blurPoly
     MainActor.assumeIsolated {
         guard let png = WhiteboardView.syntheticShot(),
               let v = WhiteboardView(png: png, dark: dark) else { exit(1) }
         v.frame = NSRect(x: 0, y: 0, width: 1200, height: 760)
         let c = v.previewCanvasSize()
         v.previewSeed(strokes: WhiteboardView.sampleStrokes(in: c),
-                      tool: pending ? .polygon : .arrow, colorIndex: 0,
+                      tool: blurPoly ? .blurPolygon : pending ? .polygon : .arrow, colorIndex: 0,
                       pendingPolygon: pending ? [NSPoint(x: c.width * 0.45, y: c.height * 0.08),
                                                  NSPoint(x: c.width * 0.62, y: c.height * 0.12),
                                                  NSPoint(x: c.width * 0.6, y: c.height * 0.28)] : [],
@@ -808,6 +810,23 @@ case "whiteboard-export-test":
         try? outData.write(to: URL(fileURLWithPath: out))
         print("in \(inRep.pixelsWide)x\(inRep.pixelsHigh) → out \(outRep.pixelsWide)x\(outRep.pixelsHigh)")
         if inRep.pixelsWide != outRep.pixelsWide || inRep.pixelsHigh != outRep.pixelsHigh { exit(1) }
+        // The sample blur rect (image fractions 0.08–0.32 × 0.36–0.52, y up) must
+        // actually change pixels: mean |Δ| over its inner half, vs the source.
+        let W = CGFloat(inRep.pixelsWide), H = CGFloat(inRep.pixelsHigh)
+        var diff = 0.0, n = 0.0
+        for fx in stride(from: 0.14, through: 0.26, by: 0.01) {
+            for fy in stride(from: 0.4, through: 0.48, by: 0.01) {
+                let x = Int(W * CGFloat(fx)), y = Int(H * (1 - CGFloat(fy)))  // colorAt is y-down
+                guard let a = inRep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                      let b = outRep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                diff += abs(a.redComponent - b.redComponent) + abs(a.greenComponent - b.greenComponent)
+                    + abs(a.blueComponent - b.blueComponent)
+                n += 1
+            }
+        }
+        let meanDiff = n > 0 ? diff / n : 0
+        print(String(format: "blur rect mean |Δ| = %.3f over %.0f samples", meanDiff, n))
+        if meanDiff < 0.03 { print("blur region unchanged — blur not exported"); exit(1) }
     }
 
 case "whiteboard-live-test":
@@ -947,6 +966,24 @@ case "whiteboard-live-test":
         view.mouseDown(with: mouse(.leftMouseDown, NSPoint(x: box.minX + 300, y: box.minY + 240)))
         view.mouseUp(with: mouse(.leftMouseUp, NSPoint(x: box.minX + 301, y: box.minY + 240)))
         check(view.strokeCount == 5, "line drag committed one stroke, bare click none")
+
+        // Blur rect: a drag commits one region; a bare click doesn't.
+        view.selectTool(.blurRect)
+        view.mouseDown(with: mouse(.leftMouseDown, NSPoint(x: box.minX + 40, y: box.minY + 100)))
+        view.mouseDragged(with: mouse(.leftMouseDragged, NSPoint(x: box.minX + 180, y: box.minY + 160)))
+        view.mouseUp(with: mouse(.leftMouseUp, NSPoint(x: box.minX + 180, y: box.minY + 160)))
+        view.mouseDown(with: mouse(.leftMouseDown, NSPoint(x: box.minX + 300, y: box.minY + 100)))
+        view.mouseUp(with: mouse(.leftMouseUp, NSPoint(x: box.minX + 301, y: box.minY + 100)))
+        check(view.strokeCount == 6, "blur rect drag committed one region, bare click none")
+
+        // Blur polygon: same vertex state machine as polygon; ⏎-equivalent closes.
+        view.selectTool(.blurPolygon)
+        for p in quad {
+            view.mouseDown(with: mouse(.leftMouseDown, p)); view.mouseUp(with: mouse(.leftMouseUp, p))
+        }
+        check(view.isDrawingPolygon && view.strokeCount == 6, "blur polygon in progress")
+        view.finishPolygon()
+        check(!view.isDrawingPolygon && view.strokeCount == 7, "blur polygon committed on finish")
 
         // Save composites at the source's pixel size and dismisses.
         view.save()
