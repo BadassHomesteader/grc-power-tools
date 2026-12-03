@@ -15,9 +15,11 @@ struct ContextSnapshot {
         let bundleID = front?.bundleIdentifier ?? ""
 
         // Only refuse when the FOCUSED field is itself a secure text field.
-        // The system-wide IsSecureEventInputEnabled() is NOT a reliable blocker:
-        // loginwindow and other background processes hold that flag for the whole
-        // login session, which would (and did) block all dictation everywhere.
+        // The system-wide IsSecureEventInputEnabled() must NOT block dictation:
+        // loginwindow can hold that flag for hours, which would (and did) block
+        // all dictation everywhere. Dictation only needs modifier keys, which
+        // macOS still delivers while it is on — but leader LETTERS are hidden
+        // from us then, which the overlay explains (OverlayPanel.showRecording).
         var secure = false
         let systemWide = AXUIElementCreateSystemWide()
         var focused: CFTypeRef?

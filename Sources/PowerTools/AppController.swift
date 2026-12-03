@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import Carbon.HIToolbox
 
 /// Glue for the dictation state machine: idle -> recording -> processing -> idle.
 ///
@@ -11,6 +12,8 @@ final class AppController {
     enum State { case idle, recording, processing }
 
     private(set) var state: State = .idle
+    /// Last Secure Input state seen at a key-down (logged on change only).
+    private var lastSecureInput = false
     var onStateChange: ((State) -> Void)?
     var lastTranscript: String = ""
     /// Live-mutable: the menu updates polish mode without a relaunch.
@@ -533,6 +536,14 @@ final class AppController {
         onStateChange?(.recording)
         recordingStarted = Date()
         overlay.showRecording()
+        // Secure Input hides letter keys from our tap (modifiers still arrive),
+        // so leaders silently do nothing — log each change so it's visible.
+        let secure = IsSecureEventInputEnabled()
+        if secure != lastSecureInput {
+            lastSecureInput = secure
+            log(secure ? "hotkey: macOS Secure Input is ON — leader letters can't reach the tap until it clears (lock & unlock the screen)"
+                       : "hotkey: macOS Secure Input is off — leader letters work again")
+        }
         // On a call (or with music playing), the speakers feed straight back
         // into the mic — mute output for exactly the duration of the hold.
         if config.muteWhileDictating { ducker.duck() }

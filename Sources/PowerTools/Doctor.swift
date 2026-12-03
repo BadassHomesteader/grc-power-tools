@@ -100,9 +100,9 @@ enum Doctor {
         let secure = IsSecureEventInputEnabled()
         checks.append(Check(
             name: "Secure input",
-            ok: true, // informational: this flag no longer blocks dictation
+            ok: !secure,
             detail: secure
-                ? "system secure-input flag is set (usually held by loginwindow) — harmless; dictation only pauses when you focus an actual password field"
+                ? "ON — macOS hides key presses from Power Tools, so leader letters (hold + E/S/T…) and ⌘Tab can't work; dictation still does. Lock & unlock the screen (⌃⌘Q) to clear it"
                 : "clear"
         ))
 

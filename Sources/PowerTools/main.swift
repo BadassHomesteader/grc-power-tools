@@ -3975,7 +3975,8 @@ case "render-overlay":
         ? "the field crew finished the meter exchange on Elm Street and headed"
         : nil
     MainActor.assumeIsolated {
-        let content = OverlayPanel.buildContent(dark: dark, speaking: speaking, partial: partial)
+        let content = OverlayPanel.buildContent(dark: dark, speaking: speaking, partial: partial,
+                                                secure: args.contains("secure"))
         guard let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) else { exit(1) }
         content.cacheDisplay(in: content.bounds, to: rep)
         if let data = rep.representation(using: .png, properties: [:]) {

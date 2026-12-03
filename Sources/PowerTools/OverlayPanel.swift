@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 
 /// A live audio waveform: dense monochrome bars driven by mic level samples.
 final class WaveformView: NSView {
@@ -128,8 +129,15 @@ final class OverlayPanel {
     /// While recording, we show the leader-key hints until the user actually speaks,
     /// then swap in the waveform.
     private var awaitingSpeech = false
+    /// This hold's hint strip shows the Secure Input notice (see showRecording).
+    private var secureNotice = false
     private static let speechThreshold: Float = 0.22
     private static let hintsText = "A ai · T text · R read · S shot · E draw · G lens · K color · H clips\nC X V files · P paste · Y shelf · D doc · ␣ chords · W ← → ↑ ↓ windows"
+    /// Shown instead of the leader hints while macOS Secure Input is on: the
+    /// system then hides every key press from Power Tools except modifiers,
+    /// so dictation works but no leader letter can arrive (Dec 2026: E/S
+    /// "stopped working" for a day with no error anywhere).
+    private static let secureInputText = "Secure Input is on — leader keys are blocked.\nFix: lock & unlock the screen (⌃⌘Q)."
 
     private enum Mode { case waveform, text, window }
     private var current: Mode = .waveform
@@ -216,7 +224,8 @@ final class OverlayPanel {
     /// Builds a static preview pill for `render-overlay`. `speaking:false` shows the
     /// armed hint state; `speaking:true` shows the live waveform; a non-nil
     /// `partial` shows the live-transcript split layout.
-    static func buildContent(dark: Bool = false, speaking: Bool = false, partial: String? = nil) -> NSView {
+    static func buildContent(dark: Bool = false, speaking: Bool = false, partial: String? = nil,
+                             secure: Bool = false) -> NSView {
         let panel = OverlayPanel()
         panel.scheme = dark ? .dark : .light
         panel.waveform.setSamples((0..<90).map { i in
@@ -229,6 +238,7 @@ final class OverlayPanel {
             panel.waveform.isHidden = true
             panel.hintStrip.isHidden = false
         }
+        if secure { panel.hintStrip.stringValue = secureInputText }
         if let partial { panel.showPartial(partial) }
         return panel.pill
     }
@@ -303,6 +313,8 @@ final class OverlayPanel {
         setMode(.waveform)
         // Start with the hints; the first real speech swaps in the waveform.
         waveform.isHidden = true
+        secureNotice = IsSecureEventInputEnabled()
+        hintStrip.stringValue = secureNotice ? Self.secureInputText : Self.hintsText
         hintStrip.isHidden = false
         awaitingSpeech = true
         present()
@@ -329,7 +341,9 @@ final class OverlayPanel {
 
     func setLevels(_ levels: [Float]) {
         for l in levels { waveform.push(CGFloat(l)) }
-        if awaitingSpeech && levels.contains(where: { $0 > Self.speechThreshold }) {
+        // The Secure Input notice outlasts noise (a loud room swaps the hints
+        // out in milliseconds); only real words (showPartial) replace it.
+        if awaitingSpeech && !secureNotice && levels.contains(where: { $0 > Self.speechThreshold }) {
             awaitingSpeech = false
             hintStrip.isHidden = true
             waveform.isHidden = false
