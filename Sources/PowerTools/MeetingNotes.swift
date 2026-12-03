@@ -594,8 +594,15 @@ final class LiveTranscriber {
 /// (AudioCapture), so dictating mid-meeting and recording never fight over a tap.
 final class MeetingMic {
     private let engine = AVAudioEngine()
+    /// Restarts and stop() run here, so a late restart can't race the teardown.
+    private let queue = DispatchQueue(label: "grc-whisper.meeting.mic")
     var onBuffer: ((AVAudioPCMBuffer) -> Void)?
+    /// The mic could not be brought back after a device change (off main).
+    var onLost: ((String) -> Void)?
     private var observer: NSObjectProtocol?
+    /// Queue-only: collapses a burst of configuration changes into one restart.
+    private var restartGen = 0
+    private var stopped = false
 
     func start() throws {
         try installAndStart()
@@ -603,34 +610,65 @@ final class MeetingMic {
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            log("meetings: mic configuration change, restarting")
+            self.queue.async { self.scheduleRestart(attempt: 1, after: 0.25) }
+        }
+    }
+
+    /// Same device-switch handling as AudioCapture: wait for the burst of
+    /// changes to settle, then retry while the new device is still coming up.
+    private func scheduleRestart(attempt: Int, after delay: Double) {
+        restartGen += 1
+        let gen = restartGen
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, gen == self.restartGen, !self.stopped else { return }
+            log("meetings: mic configuration change, restarting" + (attempt > 1 ? " (attempt \(attempt))" : ""))
             self.engine.inputNode.removeTap(onBus: 0)
             self.engine.stop()
-            try? self.installAndStart()
+            do { try self.installAndStart() } catch {
+                log("meetings: mic restart failed: \(error.localizedDescription)")
+                if attempt < 6 {
+                    self.scheduleRestart(attempt: attempt + 1, after: 0.5 * Double(attempt))
+                } else {
+                    self.onLost?("Mic lost after an audio device change — your side is no longer transcribed")
+                }
+            }
         }
     }
 
     private func installAndStart() throws {
         let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
+        // Hardware format, not outputFormat — see AudioCapture.start().
+        let format = input.inputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw NSError(domain: "GRCWhisper", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "No usable audio input device"])
         }
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
-            guard let mono = buffer.monoFloat(loudest: true) else { return }
-            self?.onBuffer?(mono)
+        try catchingObjC("meeting mic tap") {
+            input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
+                guard let mono = buffer.monoFloat(loudest: true) else { return }
+                self?.onBuffer?(mono)
+            }
         }
-        engine.prepare()
-        try engine.start()
+        do {
+            try catchingObjC("meeting mic start") {
+                engine.prepare()
+                try engine.start()
+            }
+        } catch {
+            input.removeTap(onBus: 0)
+            throw error
+        }
         log("meetings: mic running \(Int(format.sampleRate))Hz x\(format.channelCount)ch")
     }
 
     func stop() {
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        queue.sync {
+            stopped = true
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
     }
 }
 
@@ -740,6 +778,7 @@ final class MeetingRecorder {
                 self.roomLock.withLock { self.micSeconds += Double(buf.frameLength) / buf.format.sampleRate }
                 self.room?.feed(buf)
             }
+            m.onLost = { [weak self] message in self?.onWarning?(message) }
             do { try m.start(); mic = m } catch { warnings.append("Mic unavailable (\(error.localizedDescription))") }
             if mic != nil, RoomDiarizer.enabled { startDiarizer("room") }
         } else {

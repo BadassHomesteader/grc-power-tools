@@ -876,12 +876,16 @@ final class AppController {
         onStateChange?(.processing)
         Task {
             guard let png = await grabRegion() else {
-                await MainActor.run { self.finishCycle() }
+                await MainActor.run {
+                    self.finishCycle()
+                    self.overlay.showResult("No screenshot taken")
+                }
                 return
             }
             await MainActor.run {
                 defer { self.finishCycle() }
                 AppController.putImageOnClipboard(png)
+                log("capture: screenshot on clipboard (\(png.count) bytes)")
                 if search {
                     if let url = URL(string: "https://lens.google.com/") {
                         NSWorkspace.shared.open(url)

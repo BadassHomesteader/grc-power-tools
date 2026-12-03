@@ -1,0 +1,4 @@
+module ObjCCatch {
+    header "ObjCCatch.h"
+    export *
+}

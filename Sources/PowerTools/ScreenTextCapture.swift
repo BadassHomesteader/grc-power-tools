@@ -11,19 +11,24 @@ enum ScreenCapture {
     static func grabRegionPNG() async -> Data? {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("grc-shot-\(UUID().uuidString).png")
-        let ok = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+        let started = Date()
+        let status = await withCheckedContinuation { (cont: CheckedContinuation<Int32, Never>) in
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
             p.arguments = ["-i", "-x", tmp.path] // interactive region, no sound
-            p.terminationHandler = { proc in cont.resume(returning: proc.terminationStatus == 0) }
+            p.terminationHandler = { proc in cont.resume(returning: proc.terminationStatus) }
             do { try p.run() } catch {
                 log("capture: screencapture launch failed: \(error)")
-                cont.resume(returning: false)
+                cont.resume(returning: -1)
             }
         }
-        guard ok, FileManager.default.fileExists(atPath: tmp.path),
-              let data = try? Data(contentsOf: tmp), !data.isEmpty else { return nil }
-        try? FileManager.default.removeItem(at: tmp)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let data = try? Data(contentsOf: tmp)
+        // Every grab is logged: a miss used to leave no trace at all, so a
+        // cancelled selection and a failed capture looked the same.
+        log(String(format: "capture: screencapture exit %d after %.1fs, %@", status,
+                   Date().timeIntervalSince(started), data.map { "\($0.count) bytes" } ?? "no file"))
+        guard status == 0, let data, !data.isEmpty else { return nil }
         return data
     }
 

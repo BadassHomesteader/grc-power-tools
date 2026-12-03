@@ -1,5 +1,19 @@
 import Foundation
 import AVFoundation
+import ObjCCatch
+
+/// Runs `body`, turning an Objective-C exception it raises into a Swift error.
+/// AVFAudio raises (rather than throws) on some recoverable conditions —
+/// installTap with a format the hardware just switched away from — and an
+/// uncaught NSException aborts the whole app.
+func catchingObjC<T>(_ what: String, _ body: () throws -> T) throws -> T {
+    var result: Result<T, Error>?
+    if let e = PTCatchObjCException({ result = Result { try body() } }) {
+        throw NSError(domain: "GRCWhisper", code: 30, userInfo: [
+            NSLocalizedDescriptionKey: "\(what): \(e.reason ?? e.name.rawValue)"])
+    }
+    return try result!.get()  // the block ran to the end, so result is set
+}
 
 /// Always-warm microphone capture with a pre-roll ring buffer.
 ///
@@ -40,39 +54,73 @@ final class AudioCapture {
 
     func start() throws {
         let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
+        // The HARDWARE format, not outputFormat(forBus:). Mid device switch (a
+        // Bluetooth headset dropping to 16 kHz call mode when a meeting app opens
+        // the mic) the output side can still report the old 48 kHz, and a tap in
+        // that format raises "Failed to create tap due to format mismatch" — an
+        // NSException that aborted the app on most restarts (Dec 2026).
+        let format = input.inputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw NSError(domain: "GRCWhisper", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "No usable audio input device"])
         }
         currentFormat = format
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            self?.handle(buffer: buffer)
+        try catchingObjC("audio tap") {
+            input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+                self?.handle(buffer: buffer)
+            }
         }
-        engine.prepare()
-        try engine.start()
+        do {
+            try catchingObjC("audio engine start") {
+                engine.prepare()
+                try engine.start()
+            }
+        } catch {
+            input.removeTap(onBus: 0)  // the retry installs a fresh one
+            throw error
+        }
 
-        // Register exactly once: restartAfterConfigChange() re-enters start(), and a
-        // per-start observer would double the observer count on every device change.
+        // Register exactly once: restart() re-enters start(), and a per-start
+        // observer would double the observer count on every device change.
         if !observerInstalled {
             observerInstalled = true
             NotificationCenter.default.addObserver(
                 forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
             ) { [weak self] _ in
-                self?.queue.async { self?.restartAfterConfigChange() }
+                self?.queue.async { self?.scheduleRestart(attempt: 1, after: 0.25) }
             }
         }
         log("audio: engine running, input \(Int(format.sampleRate))Hz x\(format.channelCount)ch")
     }
 
-    private func restartAfterConfigChange() {
-        log("audio: configuration change, restarting engine")
+    /// Bumped on every scheduled restart, so a burst of configuration changes
+    /// (a device switch posts several) collapses into one restart. Queue-only.
+    private var restartGen = 0
+    private static let maxRestartAttempts = 6
+
+    /// Restart once the device settles; retried while it is still coming up.
+    private func scheduleRestart(attempt: Int, after delay: Double) {
+        restartGen += 1
+        let gen = restartGen
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, gen == self.restartGen else { return }  // superseded
+            self.restart(attempt: attempt)
+        }
+    }
+
+    private func restart(attempt: Int) {
+        log("audio: configuration change, restarting engine" + (attempt > 1 ? " (attempt \(attempt))" : ""))
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         ring.removeAll()
         ringDuration = 0
         do { try start() } catch {
-            log("audio: restart failed: \(error)")
+            log("audio: restart failed: \(error.localizedDescription)")
+            if attempt < Self.maxRestartAttempts {
+                scheduleRestart(attempt: attempt + 1, after: 0.5 * Double(attempt))
+            } else {
+                log("audio: mic stays off until the next device change")
+            }
         }
     }
 

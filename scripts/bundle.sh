@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 BUNDLE_ID="com.grc.whisper"
 APP_NAME="Power Tools"
 OLD_APP_NAME="GRC Whisper"
-VERSION="1.109.0"
+VERSION="1.109.1"
 DIST="dist"
 APP="$DIST/$APP_NAME.app"
 
@@ -34,11 +34,15 @@ mkdir -p .build
 # swiftc mishandles a bare .c file mixed into a large multi-file Swift build
 # (passes it straight to ld, which rejects it) — precompile with clang instead.
 clang -c Sources/FluidAudioVendored/MachTaskSelfWrapper/MachTaskSelf.c -o .build/MachTaskSelf.o
+# Objective-C @try/@catch shim (Swift can't catch NSExceptions) — see ObjCCatch.h.
+clang -c -fobjc-arc -fmodules -ISources/ObjCCatch/include Sources/ObjCCatch/ObjCCatch.m -o .build/ObjCCatch.o
 swiftc -swift-version 5 -O \
     -Xcc -ISources/FluidAudioVendored/MachTaskSelfWrapper/include \
+    -Xcc -ISources/ObjCCatch/include \
     Sources/PowerTools/*.swift \
     $(find Sources/FluidAudioVendored -name "*.swift") \
     .build/MachTaskSelf.o \
+    .build/ObjCCatch.o \
     -o .build/PowerTools
 
 echo "==> assembling $APP"
