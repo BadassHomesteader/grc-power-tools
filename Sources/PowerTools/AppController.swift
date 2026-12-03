@@ -674,7 +674,12 @@ final class AppController {
                 guard self.cycle == gen else { return }
                 self.utterance = nil
                 guard !raw.isEmpty else {
-                    self.overlay.showError("Didn't catch that")
+                    // A short wordless hold while Secure Input is on is almost
+                    // always a leader key (hold + E, S…) that macOS hid from the
+                    // tap — "Didn't catch that" sent the user hunting (Dec 2026).
+                    self.overlay.showError(heldMs < 1500 && IsSecureEventInputEnabled()
+                        ? "Secure Input is on — lock & unlock the screen (⌃⌘Q)"
+                        : "Didn't catch that")
                     self.finishCycle()
                     return
                 }
