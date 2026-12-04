@@ -481,7 +481,38 @@ case "paste-test":
     check("suggest: JSON", suggested(PasteInput(text: "{\"a\":1}", html: nil, rtf: nil, image: nil)).joined(separator: ","), "json")
     check("suggest: hard-wrapped prose", suggested(PasteInput(text: "The crew finished the north side\nbefore lunch and then they went\nover to the south side of town.", html: nil, rtf: nil, image: nil)).joined(separator: ","), "unwrap")
     check("suggest: plain sentence → none", suggested(PasteInput(text: "See you at 3.", html: nil, rtf: nil, image: nil)).joined(separator: ","), "")
-    ok("image only hides the text rows", AdvancedPaste.available(for: PasteInput(text: "", html: nil, rtf: nil, image: Data([1]))).map(\.id) == ["ocr"])
+    ok("image only hides the text rows", AdvancedPaste.available(for: PasteInput(text: "", html: nil, rtf: nil, image: Data([1]))).map(\.id) == ["ocr", "imgsmaller", "imghalf", "imgsmall"])
+    // Image rows: a 4000 × 3000 PNG shrinks; an 800 × 600 one is left alone.
+    func testPNG(_ w: Int, _ h: Int) -> Data {
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4,
+                                   hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSColor.systemTeal.setFill(); NSRect(x: 0, y: 0, width: w, height: h).fill()
+        NSColor.white.setFill(); NSRect(x: w / 4, y: h / 4, width: w / 2, height: h / 2).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.representation(using: .png, properties: [:])!
+    }
+    func size(_ r: PasteResult) -> String {
+        switch r {
+        case .image(let png, let w, let h):
+            let info = ImageOps.info(png)
+            return info.map { $0.width == w && $0.height == h ? "\(w)x\(h)" : "header \($0.width)x\($0.height) ≠ \(w)x\(h)" } ?? "unreadable PNG"
+        case .failure(let m): return "failure: \(m)"
+        default: return "not an image"
+        }
+    }
+    let big = testPNG(4000, 3000), small = testPNG(800, 600)
+    check("smaller image: 4000×3000 → longest side 1920", size(AdvancedPaste.resized(big, .maxSide(1920))), "1920x1440")
+    check("half size: 4000×3000 → 2000×1500", size(AdvancedPaste.resized(big, .scale(0.5))), "2000x1500")
+    check("small image: 4000×3000 → 1024×768", size(AdvancedPaste.resized(big, .maxSide(1024))), "1024x768")
+    check("already small: 800×600 is left alone", size(AdvancedPaste.resized(small, .maxSide(1920))), "failure: Already 800 × 600 px — nothing to shrink")
+    check("not an image → says so", size(AdvancedPaste.resized(Data([1, 2, 3]), .maxSide(1920))), "failure: Can't read the copied image")
+    if let tiff = NSImage(data: big)?.tiffRepresentation {
+        check("a TIFF clipboard shrinks too", size(AdvancedPaste.resized(tiff, .maxSide(1920))), "1920x1440")
+    } else { ok("a TIFF clipboard shrinks too", false) }
+    check("suggest: big image → text from image, smaller image", suggested(PasteInput(text: "", html: nil, rtf: nil, image: big)).joined(separator: ","), "ocr,imgsmaller")
+    check("suggest: small image → text from image only", suggested(PasteInput(text: "", html: nil, rtf: nil, image: small)).joined(separator: ","), "ocr")
     ok("no formatting hides the formatted rows", !AdvancedPaste.available(for: PasteInput(text: "x", html: nil, rtf: nil, image: nil)).contains { $0.needs == .rich })
     let keys = AdvancedPaste.transforms.compactMap(\.key)
     ok("chord letters are unique", Set(keys).count == keys.count)

@@ -1049,6 +1049,7 @@ final class AppController {
                 // formatted result lands as its text. No clipboard swap, no ⌘V.
                 switch result {
                 case .failure(let message): overlay.showError(message)
+                case .image: overlay.showError("This text box takes text, not images")
                 case .text(let text), .rich(let text, _):
                     if !OwnTextTarget.paste(text, into: tv) { overlay.showError("That text box closed — nothing pasted") }
                 }
@@ -1068,6 +1069,14 @@ final class AppController {
                 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(220)) {
                     try? Inserter.insert(text, rich: flavors, restoreDelayMs: self.config.clipboardRestoreDelayMs)
                 }
+            case .image(let png, let w, let h):
+                // The smaller image stays on the clipboard, so it can go to a second place too.
+                let was = input.image.flatMap(ImageOps.info)
+                log("advanced paste: \(t.id) → \(was.map { "\($0.width)×\($0.height) \($0.bytes)B → " } ?? "")\(w)×\(h) \(png.count)B PNG")
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(220)) {
+                    Inserter.pasteImageLeavingOnClipboard(png)
+                }
+                overlay.showSuccess("Pasted \(w) × \(h) px · \(ImageOps.bytes(png.count)) — also on the clipboard")
             }
         }
         switch t.kind {
@@ -1094,6 +1103,16 @@ final class AppController {
                 await MainActor.run {
                     self.overlay.hide()
                     paste(text.isEmpty ? .failure(t.emptyMessage) : .text(text))
+                }
+            }
+        case .image(let r):
+            guard let image = input.image else { paste(.failure("Copy an image first")); return }
+            overlay.showProcessing()
+            Task.detached {
+                let result = AdvancedPaste.resized(image, r)
+                await MainActor.run {
+                    self.overlay.hide()
+                    paste(result)
                 }
             }
         default:

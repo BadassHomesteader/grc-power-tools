@@ -1,4 +1,5 @@
 import Cocoa
+import UniformTypeIdentifiers
 
 /// What was on the clipboard when hold + P was pressed — read once, before the
 /// drawer opens, so nothing that happens later can change what gets pasted.
@@ -24,6 +25,7 @@ struct PasteInput {
 enum PasteResult {
     case text(String)
     case rich(text: String, flavors: [(NSPasteboard.PasteboardType, Data)])
+    case image(png: Data, width: Int, height: Int)   // a smaller copy of a copied image
     case failure(String)   // nothing to paste — the message says why
 }
 
@@ -32,7 +34,7 @@ enum PasteResult {
 /// formatted, table → Excel cells, lists, extracts, case, AI…). hold + P then a
 /// letter pastes one of them with no drawer at all.
 enum AdvancedPaste {
-    enum Group: String, CaseIterable { case format = "Format", text = "Text", data = "Data", ai = "AI" }
+    enum Group: String, CaseIterable { case format = "Format", text = "Text", data = "Data", image = "Image", ai = "AI" }
     /// What a transform needs on the clipboard; rows that can't run are hidden.
     enum Needs { case text, rich, image }
     enum Kind {
@@ -40,6 +42,7 @@ enum AdvancedPaste {
         case uncolor(emailFont: Bool)         // formatted paste minus theme colors (and fonts)
         case markdown                         // Markdown text → real formatting
         case ocr                              // text out of a copied image
+        case image(ImageOps.Resize)           // a smaller copy of a copied image
         case ai(String)                       // Claude system prompt
     }
 
@@ -132,6 +135,16 @@ enum AdvancedPaste {
         Transform(id: "json", title: "Pretty JSON", subtitle: "indent JSON, key order kept", icon: "curlybraces",
                   group: .data, key: nil, keywords: "format indent", needs: .text, kind: tOpt(DataOps.prettyJSON),
                   emptyMessage: "The clipboard isn't valid JSON"),
+        // Image — fewer pixels, still PNG, so a chat box's "file is too large" goes away
+        Transform(id: "imgsmaller", title: "Smaller image", subtitle: "longest side 1920 px · for chat, email, Claude",
+                  icon: "photo", group: .image, key: "Z", keywords: "resize downsize shrink compress photo picture screenshot file too large",
+                  needs: .image, kind: .image(.maxSide(1920))),
+        Transform(id: "imghalf", title: "Half size", subtitle: "50% width and height · a quarter of the pixels",
+                  icon: "arrow.down.right.and.arrow.up.left", group: .image, key: "H",
+                  keywords: "resize downsize shrink scale photo picture screenshot", needs: .image, kind: .image(.scale(0.5))),
+        Transform(id: "imgsmall", title: "Small image", subtitle: "longest side 1024 px",
+                  icon: "photo.badge.arrow.down", group: .image, key: nil,
+                  keywords: "resize downsize shrink thumbnail photo picture screenshot", needs: .image, kind: .image(.maxSide(1024))),
         // AI
         Transform(id: "summarize", title: "Summarize", subtitle: "AI · the key points", icon: "text.quote",
                   group: .ai, key: nil, keywords: "claude short", needs: .text,
@@ -175,7 +188,10 @@ enum AdvancedPaste {
     static func suggestions(for input: PasteInput) -> [Transform] {
         var ids: [String] = []
         let text = input.text
-        if input.image != nil, text.isEmpty { ids.append("ocr") }
+        if let image = input.image, text.isEmpty {
+            ids.append("ocr")
+            if let info = ImageOps.info(image), max(info.width, info.height) > 1920 { ids.append("imgsmaller") }
+        }
         if let h = input.html {
             if RichText.hasThemeColors(h) { ids.append("uncolor") }
             if h.range(of: "<table", options: .caseInsensitive) != nil { ids.append("tsv") }
@@ -211,10 +227,79 @@ enum AdvancedPaste {
             return .rich(text: input.text, flavors: flavors)
         case .markdown:
             return .rich(text: input.text, flavors: Markdown.payload(input.text))
+        case .image(let r):
+            guard let image = input.image else { return .failure("Copy an image first") }
+            return resized(image, r)
         case .ocr, .ai:
             return .failure("This one runs in the background")
         }
     }
+
+    /// The image transforms' result. Not main-actor: a 5K screenshot takes a
+    /// few hundred ms, so the controller and the drawer run it in the background.
+    static func resized(_ image: Data, _ r: ImageOps.Resize) -> PasteResult {
+        guard let info = ImageOps.info(image) else { return .failure("Can't read the copied image") }
+        guard let out = ImageOps.resize(image, r) else {
+            return .failure("Already \(info.width) × \(info.height) px — nothing to shrink")
+        }
+        return .image(png: out.png, width: out.width, height: out.height)
+    }
+}
+
+/// Smaller copies of a copied image (hold + P ▸ Image). The output is PNG —
+/// the one image flavor every app reads (Chromium / Electron chat boxes take
+/// nothing else) — and fewer pixels is what makes the file smaller.
+enum ImageOps {
+    enum Resize {
+        case maxSide(Int)    // longest side at most this many pixels
+        case scale(Double)   // both sides times this
+    }
+
+    struct Info { let width: Int; let height: Int; let bytes: Int }
+
+    /// Pixel size from the header only — cheap even for a 5K TIFF.
+    static func info(_ data: Data) -> Info? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil), let best = largest(src) else { return nil }
+        return Info(width: best.width, height: best.height, bytes: data.count)
+    }
+
+    /// A TIFF can hold several sizes (1x and 2x); use the biggest.
+    private static func largest(_ src: CGImageSource) -> (index: Int, width: Int, height: Int)? {
+        var best: (index: Int, width: Int, height: Int)?
+        for i in 0..<CGImageSourceGetCount(src) {
+            guard let p = CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any],
+                  let w = p[kCGImagePropertyPixelWidth] as? Int, let h = p[kCGImagePropertyPixelHeight] as? Int else { continue }
+            if best.map({ w * h > $0.width * $0.height }) ?? true { best = (i, w, h) }
+        }
+        return best
+    }
+
+    /// PNG of the smaller image; nil when it can't be read or is already that small.
+    static func resize(_ data: Data, _ r: Resize) -> (png: Data, width: Int, height: Int)? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil), let best = largest(src) else { return nil }
+        let long = max(best.width, best.height)
+        let target: Int
+        switch r {
+        case .maxSide(let m): target = m
+        case .scale(let s): target = Int((Double(long) * s).rounded())
+        }
+        guard target >= 1, target < long else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: target,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, best.index, opts as CFDictionary) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, cg, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return (out as Data, cg.width, cg.height)
+    }
+
+    /// "14.2 MB"
+    static func bytes(_ n: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file) }
 }
 
 /// "Formatted, no colors": dark-theme apps (Antigravity / VS Code chat, Chrome

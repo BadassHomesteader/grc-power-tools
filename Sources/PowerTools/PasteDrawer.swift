@@ -137,6 +137,8 @@ final class PasteDrawerView: NSView {
     private let previewText = NSTextView(usingTextLayoutManager: false)
     private var previewCache: [String: NSAttributedString] = [:]
     private var ocrText: String?         // nil until the background OCR finishes
+    private let imageInfo: ImageOps.Info?
+    private var imageResults: [String: PasteResult] = [:]   // image rows, filled in the background
     private var symbolCache: [String: NSImage] = [:]
 
     init(input: PasteInput, dark: Bool) {
@@ -144,6 +146,7 @@ final class PasteDrawerView: NSView {
         self.dark = dark
         self.available = AdvancedPaste.available(for: input)
         self.suggested = AdvancedPaste.suggestions(for: input)
+        self.imageInfo = input.image.flatMap(ImageOps.info)
         super.init(frame: .zero)
 
         // The preview is a white page: the paste as it lands in an email.
@@ -181,6 +184,22 @@ final class PasteDrawerView: NSView {
                     self.ocrText = text
                     self.previewCache["ocr"] = nil
                     self.updatePreview()
+                }
+            }
+            // The smaller copies too, so their rows preview the real new size.
+            let jobs: [(String, ImageOps.Resize)] = available.compactMap {
+                if case .image(let r) = $0.kind { return ($0.id, r) }
+                return nil
+            }
+            Task.detached { [weak self] in
+                for (id, r) in jobs {
+                    let result = AdvancedPaste.resized(image, r)
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.imageResults[id] = result
+                        self.previewCache[id] = nil
+                        self.updatePreview()
+                    }
                 }
             }
         }
@@ -286,6 +305,9 @@ final class PasteDrawerView: NSView {
         case .ocr:
             guard let ocrText else { return note("Reading the text in the image…") }
             return ocrText.isEmpty ? note("No text found in the image") : plain(ocrText)
+        case .image:
+            guard let result = imageResults[t.id] else { return note("Making the smaller image…") }
+            return imagePreview(result)
         default:
             break
         }
@@ -303,7 +325,33 @@ final class PasteDrawerView: NSView {
                 return blackWhereUnset(a)
             }
             return plain(text)
+        case .image:
+            return note("")   // image rows are previewed by imagePreview
         }
+    }
+
+    /// "5120 × 2880 px · 14.2 MB → 1920 × 1080 px · 1.6 MB", over a thumbnail.
+    private func imagePreview(_ result: PasteResult) -> NSAttributedString {
+        guard case .image(let png, let w, let h) = result else {
+            if case .failure(let msg) = result { return note(msg) }
+            return note("")
+        }
+        let m = NSMutableAttributedString()
+        let from = imageInfo.map { "\($0.width) × \($0.height) px · \(ImageOps.bytes($0.bytes))  →  " } ?? ""
+        m.append(NSAttributedString(string: from, attributes: [
+            .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor(white: 0.45, alpha: 1)]))
+        m.append(NSAttributedString(string: "\(w) × \(h) px · \(ImageOps.bytes(png.count))\n", attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.black]))
+        if let img = NSImage(data: png) {
+            let attachment = NSTextAttachment()
+            attachment.image = img
+            let maxW = max(bounds.width - 28 - 24, 100), maxH = max(previewH - 40 - 46, 60)
+            let k = min(maxW / CGFloat(w), maxH / CGFloat(h), 1)
+            attachment.bounds = NSRect(x: 0, y: 0, width: CGFloat(w) * k, height: CGFloat(h) * k)
+            m.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 4)]))
+            m.append(NSAttributedString(attachment: attachment))
+        }
+        return m
     }
 
     /// Text with no color of its own shows as the target's default: black on white.
@@ -342,7 +390,9 @@ final class PasteDrawerView: NSView {
             parts.append(n == 1 ? "1 character" : "\(n.formatted()) characters")
         }
         if input.hasRich { parts.append("formatted") }
-        if input.image != nil { parts.append("image") }
+        if let info = imageInfo {
+            parts.append("image \(info.width) × \(info.height) px, \(ImageOps.bytes(info.bytes))")
+        } else if input.image != nil { parts.append("image") }
         return "Clipboard: " + parts.joined(separator: " · ")
     }
 
