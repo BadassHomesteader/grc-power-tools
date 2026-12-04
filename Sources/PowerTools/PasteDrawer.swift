@@ -333,8 +333,10 @@ final class PasteDrawerView: NSView {
     /// "5120 × 2880 px · 14.2 MB → 1920 × 1080 px · 1.6 MB", over a thumbnail.
     private func imagePreview(_ result: PasteResult) -> NSAttributedString {
         guard case .image(let png, let w, let h) = result else {
-            if case .failure(let msg) = result { return note(msg) }
-            return note("")
+            // Show the clipboard's image under the message, so a wrong copy is obvious.
+            let m = NSMutableAttributedString(attributedString: note(result.failureMessage ?? ""))
+            if let data = input.image, let info = imageInfo { appendThumbnail(NSImage(data: data), info.width, info.height, to: m) }
+            return m
         }
         let m = NSMutableAttributedString()
         let from = imageInfo.map { "\($0.width) × \($0.height) px · \(ImageOps.bytes($0.bytes))  →  " } ?? ""
@@ -342,16 +344,19 @@ final class PasteDrawerView: NSView {
             .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor(white: 0.45, alpha: 1)]))
         m.append(NSAttributedString(string: "\(w) × \(h) px · \(ImageOps.bytes(png.count))\n", attributes: [
             .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.black]))
-        if let img = NSImage(data: png) {
-            let attachment = NSTextAttachment()
-            attachment.image = img
-            let maxW = max(bounds.width - 28 - 24, 100), maxH = max(previewH - 40 - 46, 60)
-            let k = min(maxW / CGFloat(w), maxH / CGFloat(h), 1)
-            attachment.bounds = NSRect(x: 0, y: 0, width: CGFloat(w) * k, height: CGFloat(h) * k)
-            m.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 4)]))
-            m.append(NSAttributedString(attachment: attachment))
-        }
+        appendThumbnail(NSImage(data: png), w, h, to: m)
         return m
+    }
+
+    private func appendThumbnail(_ img: NSImage?, _ w: Int, _ h: Int, to m: NSMutableAttributedString) {
+        guard let img, w > 0, h > 0 else { return }
+        let attachment = NSTextAttachment()
+        attachment.image = img
+        let maxW = max(bounds.width - 28 - 24, 100), maxH = max(previewH - 40 - 46, 60)
+        let k = min(maxW / CGFloat(w), maxH / CGFloat(h), 1)
+        attachment.bounds = NSRect(x: 0, y: 0, width: CGFloat(w) * k, height: CGFloat(h) * k)
+        m.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 4)]))
+        m.append(NSAttributedString(attachment: attachment))
     }
 
     /// Text with no color of its own shows as the target's default: black on white.

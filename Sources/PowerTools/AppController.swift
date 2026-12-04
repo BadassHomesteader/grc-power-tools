@@ -1058,6 +1058,7 @@ final class AppController {
             target.refocus()
             switch result {
             case .failure(let message):
+                log("advanced paste: \(t.id) → \(message)")
                 overlay.showError(message)
             case .text(let text):
                 // let focus land in the target field before the synthetic ⌘V
@@ -1107,6 +1108,7 @@ final class AppController {
             }
         case .image(let r):
             guard let image = input.image else { paste(.failure("Copy an image first")); return }
+            if let info = ImageOps.info(image) { log("advanced paste: \(t.id) on \(info.width)×\(info.height) \(info.bytes)B") }
             overlay.showProcessing()
             Task.detached {
                 let result = AdvancedPaste.resized(image, r)

@@ -506,7 +506,40 @@ case "paste-test":
     check("smaller image: 4000×3000 → longest side 1920", size(AdvancedPaste.resized(big, .maxSide(1920))), "1920x1440")
     check("half size: 4000×3000 → 2000×1500", size(AdvancedPaste.resized(big, .scale(0.5))), "2000x1500")
     check("small image: 4000×3000 → 1024×768", size(AdvancedPaste.resized(big, .maxSide(1024))), "1024x768")
-    check("already small: 800×600 is left alone", size(AdvancedPaste.resized(small, .maxSide(1920))), "failure: Already 800 × 600 px — nothing to shrink")
+    ok("already small: 800×600 is left alone, and the message names its size",
+       size(AdvancedPaste.resized(small, .maxSide(1920))).hasPrefix("failure: The copied image is already small — 800 × 600 px, "))
+    // Photo-like noise: PNG can't compress it, so pixels alone don't get it under a text-message limit.
+    func noisePNG(_ w: Int, _ h: Int) -> Data {
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 3,
+                                   hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        var g = SystemRandomNumberGenerator()
+        let n = rep.bytesPerRow * h
+        for i in 0..<n { rep.bitmapData![i] = UInt8.random(in: 0...255, using: &g) }
+        return rep.representation(using: .png, properties: [:])!
+    }
+    func fitBytes(_ r: PasteResult) -> String {
+        guard case .image(let png, let w, let h) = r else { return size(r) }
+        return png.count <= 1_000_000 && max(w, h) <= 1920 ? "fits" : "\(w)x\(h) \(png.count)B"
+    }
+    let fit = ImageOps.Resize.fit(maxSide: 1920, maxBytes: 1_000_000)
+    let photo = noisePNG(2400, 1500), photoSmallPx = noisePNG(1500, 1000)
+    print("    (noise PNGs: 2400×1500 \(photo.count)B, 1500×1000 \(photoSmallPx.count)B)")
+    check("smaller image: a 2400 px photo lands under 1 MB", fitBytes(AdvancedPaste.resized(photo, fit)), "fits")
+    check("smaller image: a 1500 px photo over 1 MB still shrinks (no 'already small')", fitBytes(AdvancedPaste.resized(photoSmallPx, fit)), "fits")
+    check("smaller image: a big screenshot only loses pixels", size(AdvancedPaste.resized(big, fit)), "1920x1440")
+    ok("smaller image: a small PNG under 1 MB is left alone", size(AdvancedPaste.resized(small, fit)).hasPrefix("failure: The copied image is already small"))
+    // A picture file copied in Finder: use the file, not the icon Finder puts beside it.
+    let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("pt-paste-test-\(getpid()).png")
+    try? big.write(to: fileURL)
+    let testPB = NSPasteboard(name: NSPasteboard.Name("pt-paste-test-\(getpid())"))
+    testPB.clearContents()
+    let fileItem = NSPasteboardItem()
+    fileItem.setString(fileURL.absoluteString, forType: .fileURL)
+    fileItem.setData(NSImage(data: small)!.tiffRepresentation!, forType: .tiff)   // stands in for Finder's icon
+    testPB.writeObjects([fileItem])
+    ok("a picture file copied in Finder reads the file, not its icon", PasteInput.read(testPB).image == big)
+    testPB.releaseGlobally()
+    try? FileManager.default.removeItem(at: fileURL)
     check("not an image → says so", size(AdvancedPaste.resized(Data([1, 2, 3]), .maxSide(1920))), "failure: Can't read the copied image")
     if let tiff = NSImage(data: big)?.tiffRepresentation {
         check("a TIFF clipboard shrinks too", size(AdvancedPaste.resized(tiff, .maxSide(1920))), "1920x1440")
@@ -2360,6 +2393,21 @@ case "shot-hud-test":
         check("hide() — what grabRegion() calls — takes it off screen", ownWindowsOnScreen() == 0)
         print(fails == 0 ? "ALL PASS" : "\(fails) FAILED")
         exit(fails == 0 ? 0 : 1)
+    }
+
+case "image-shrink":
+    // image-shrink <in> <out.png> [smaller|half|small] — the hold + P ▸ Image rows on a file.
+    guard args.count >= 3, let data = FileManager.default.contents(atPath: args[1]) else {
+        print("usage: image-shrink <in> <out.png> [smaller|half|small]"); exit(2)
+    }
+    let id = args.count >= 4 ? "img" + args[3] : "imgsmaller"
+    guard let t = AdvancedPaste.transforms.first(where: { $0.id == id }), case .image(let r) = t.kind else { print("no row \(id)"); exit(2) }
+    switch AdvancedPaste.resized(data, r) {
+    case .image(let png, let w, let h):
+        try? png.write(to: URL(fileURLWithPath: args[2]))
+        print("\(t.title): \(ImageOps.info(data).map { "\($0.width)×\($0.height) \($0.bytes)B" } ?? "?") → \(w)×\(h) \(png.count)B")
+    case .failure(let m): print(m); exit(1)
+    default: exit(1)
     }
 
 case "clean-links":

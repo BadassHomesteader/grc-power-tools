@@ -17,7 +17,16 @@ struct PasteInput {
             text: pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
             html: pb.string(forType: .html),
             rtf: pb.data(forType: .rtf),
-            image: pb.data(forType: .png) ?? pb.data(forType: .tiff))
+            image: imageFile(pb) ?? pb.data(forType: .png) ?? pb.data(forType: .tiff))
+    }
+
+    /// A picture file copied in Finder: the pasteboard's own image is only the
+    /// file's icon, so read the file itself.
+    private static func imageFile(_ pb: NSPasteboard) -> Data? {
+        guard let url = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL])?.first,
+              let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image),
+              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size < 200_000_000 else { return nil }
+        return try? Data(contentsOf: url)
     }
 }
 
@@ -27,6 +36,8 @@ enum PasteResult {
     case rich(text: String, flavors: [(NSPasteboard.PasteboardType, Data)])
     case image(png: Data, width: Int, height: Int)   // a smaller copy of a copied image
     case failure(String)   // nothing to paste — the message says why
+
+    var failureMessage: String? { if case .failure(let m) = self { return m }; return nil }
 }
 
 /// Advanced Paste: hold hotkey + P → a drawer of ways to reshape the clipboard
@@ -136,9 +147,10 @@ enum AdvancedPaste {
                   group: .data, key: nil, keywords: "format indent", needs: .text, kind: tOpt(DataOps.prettyJSON),
                   emptyMessage: "The clipboard isn't valid JSON"),
         // Image — fewer pixels, still PNG, so a chat box's "file is too large" goes away
-        Transform(id: "imgsmaller", title: "Smaller image", subtitle: "longest side 1920 px · for chat, email, Claude",
-                  icon: "photo", group: .image, key: "Z", keywords: "resize downsize shrink compress photo picture screenshot file too large",
-                  needs: .image, kind: .image(.maxSide(1920))),
+        Transform(id: "imgsmaller", title: "Smaller image", subtitle: "under 1 MB, longest side 1920 px · texts, chat, email",
+                  icon: "photo", group: .image, key: "Z",
+                  keywords: "resize downsize shrink compress photo picture screenshot file too large google voice mms sms text message",
+                  needs: .image, kind: .image(.fit(maxSide: 1920, maxBytes: 1_000_000))),
         Transform(id: "imghalf", title: "Half size", subtitle: "50% width and height · a quarter of the pixels",
                   icon: "arrow.down.right.and.arrow.up.left", group: .image, key: "H",
                   keywords: "resize downsize shrink scale photo picture screenshot", needs: .image, kind: .image(.scale(0.5))),
@@ -190,7 +202,9 @@ enum AdvancedPaste {
         let text = input.text
         if let image = input.image, text.isEmpty {
             ids.append("ocr")
-            if let info = ImageOps.info(image), max(info.width, info.height) > 1920 { ids.append("imgsmaller") }
+            if let info = ImageOps.info(image), max(info.width, info.height) > 1920 || info.bytes > 1_000_000 {
+                ids.append("imgsmaller")
+            }
         }
         if let h = input.html {
             if RichText.hasThemeColors(h) { ids.append("uncolor") }
@@ -240,7 +254,8 @@ enum AdvancedPaste {
     static func resized(_ image: Data, _ r: ImageOps.Resize) -> PasteResult {
         guard let info = ImageOps.info(image) else { return .failure("Can't read the copied image") }
         guard let out = ImageOps.resize(image, r) else {
-            return .failure("Already \(info.width) × \(info.height) px — nothing to shrink")
+            // Say which image it is: the clipboard may not hold the one you meant.
+            return .failure("The copied image is already small — \(info.width) × \(info.height) px, \(ImageOps.bytes(info.bytes))")
         }
         return .image(png: out.png, width: out.width, height: out.height)
     }
@@ -251,8 +266,9 @@ enum AdvancedPaste {
 /// nothing else) — and fewer pixels is what makes the file smaller.
 enum ImageOps {
     enum Resize {
-        case maxSide(Int)    // longest side at most this many pixels
-        case scale(Double)   // both sides times this
+        case maxSide(Int)                       // longest side at most this many pixels
+        case scale(Double)                      // both sides times this
+        case fit(maxSide: Int, maxBytes: Int)   // that longest side AND a file-size budget
     }
 
     struct Info { let width: Int; let height: Int; let bytes: Int }
@@ -278,19 +294,41 @@ enum ImageOps {
     static func resize(_ data: Data, _ r: Resize) -> (png: Data, width: Int, height: Int)? {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil), let best = largest(src) else { return nil }
         let long = max(best.width, best.height)
-        let target: Int
         switch r {
-        case .maxSide(let m): target = m
-        case .scale(let s): target = Int((Double(long) * s).rounded())
+        case .maxSide(let m):
+            guard m >= 1, m < long else { return nil }
+            return encode(src, best.index, side: m)
+        case .scale(let s):
+            let side = Int((Double(long) * s).rounded())
+            guard side >= 1, side < long else { return nil }
+            return encode(src, best.index, side: side)
+        case .fit(let maxSide, let maxBytes):
+            // A text-message (MMS) limit is bytes, not pixels: a 1800 px photo
+            // can still be 3 MB as PNG. Already a PNG inside both limits → nothing to do.
+            if long <= maxSide, data.count <= maxBytes, isPNG(data) { return nil }
+            var side = min(long, maxSide)
+            var out: (png: Data, width: Int, height: Int)?
+            for _ in 0..<6 {
+                out = encode(src, best.index, side: side)
+                guard let o = out, o.png.count > maxBytes, side > 320 else { break }
+                // PNG size follows the pixel count: shrink by the square root of the overshoot, with a margin.
+                side = max(320, Int(Double(side) * (Double(maxBytes) / Double(o.png.count)).squareRoot() * 0.92))
+            }
+            return out
         }
-        guard target >= 1, target < long else { return nil }
+    }
+
+    private static func isPNG(_ d: Data) -> Bool { d.starts(with: [0x89, 0x50, 0x4E, 0x47]) }
+
+    /// The image at `side` px on its longest side, as PNG.
+    private static func encode(_ src: CGImageSource, _ index: Int, side target: Int) -> (png: Data, width: Int, height: Int)? {
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: target,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
         ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, best.index, opts as CFDictionary) else { return nil }
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, index, opts as CFDictionary) else { return nil }
         let out = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(dest, cg, nil)
